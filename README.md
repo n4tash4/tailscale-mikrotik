@@ -17,29 +17,9 @@ The examples use a container on `172.17.0.2` behind a bridge with the gateway `1
 	docker run --privileged --rm tonistiigi/binfmt --install all
 	```
 
-## Build
+## Reference
 
-```sh
-./build.sh          # writes tailscale-arm32.tar and tailscale-arm64.tar
-./build.sh arm64    # arm64 only
-./build.sh arm32    # arm32 only
-NO_CACHE=1 ./build.sh
-```
-
-`build.sh` clones Tailscale into `./tailscale` at the tag `v$TAILSCALE_VERSION`. If `./tailscale` already holds another version, the script checks out the pinned tag, but it stops if the clone has local changes. To change the version, edit `TAILSCALE_VERSION` in `build.sh`. Docker cross-compiles Tailscale in a Go build stage.
-
-After each build, the script fails if the image has a duplicate or empty layer, because RouterOS cannot mount such an image. The Dockerfile also starts the status endpoint during the build and fails if the response is not valid.
-
-| File | Platform | Base image | Devices |
-|---|---|---|---|
-| `tailscale-arm64.tar` | `linux/arm64` | `arm64v8/debian:bookworm-slim` | arm64 boards, such as the RB5009. |
-| `tailscale-arm32.tar` | `linux/arm/v5` | `arm32v5/debian:bookworm-slim` | EN7562CT boards, such as the hAP ax S and hEX Refresh. |
-
-The EN7562CT container runtime raises `SIGILL` on ARMv7 hard-float code, so the arm32 build uses `GOARM=5` and Debian's soft-float `armel` port.
-
-To find a device's architecture, run `/system/resource/print` and read `architecture-name`.
-
-## Paths on the device
+### Paths on the device
 
 | Path | Purpose |
 |---|---|
@@ -50,7 +30,7 @@ To find a device's architecture, run `/system/resource/print` and read `architec
 
 If you lose `tailscaled.state`, the node needs a new auth key and gets a new tailnet address.
 
-## Environment variables
+### Environment variables
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -69,14 +49,14 @@ If you lose `tailscaled.state`, the node needs a new auth key and gets a new tai
 
 Each start runs `tailscale up --reset`, so put every `tailscale up` flag you need in `TAILSCALE_ARGS`. To make the node an exit node, add `--advertise-exit-node` there, then approve the exit node in the Tailscale admin console.
 
-## Ports
+### Ports
 
 | Port | Use |
 |---|---|
 | 8088/tcp | Status endpoint. Changes if you set `STATUS_LISTEN`. |
 | 22/tcp | SSH, public key only. |
 
-## Status endpoint
+### Status endpoint
 
 `GET http://<container-ip>:8088/cgi-bin/status` returns JSON.
 
@@ -88,7 +68,49 @@ A RouterOS script can poll the endpoint, for example to advertise the tailnet ro
 
 `busybox httpd` runs as `nobody` and starts with a cleared environment that holds only `PATH`, so the CGI cannot see `AUTH_KEY` or `AUTHORIZED_KEYS`. The script restarts `httpd` 2 seconds after it exits.
 
-## Deploy
+### Process model
+
+```
+ts-init (PID 1)
+└── tailscale.sh
+    ├── tailscaled
+    ├── busybox httpd (status endpoint)
+    └── sshd -D
+```
+
+`ts-init` ([init/main.go](init/main.go)) adopts orphaned processes and reaps them. It forwards `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGWINCH` to `tailscale.sh`, and exits with the script's exit code.
+
+RouterOS sends the stop signal only if PID 1 has a signal handler installed. Without one, RouterOS sends `SIGKILL`.
+
+On `SIGTERM`, `tailscale.sh` stops `sshd`, the status server, and `tailscaled`. A clean `tailscaled` shutdown lets it tell the control server that it is leaving, so another subnet router takes over sooner.
+
+If `tailscaled` exits, the script exits with its status. Use `restart-policy=on-failure` so RouterOS restarts the container.
+
+## Procedures
+
+### Build
+
+```sh
+./build.sh          # writes tailscale-arm32.tar and tailscale-arm64.tar
+./build.sh arm64    # arm64 only
+./build.sh arm32    # arm32 only
+NO_CACHE=1 ./build.sh
+```
+
+`build.sh` clones Tailscale into `./tailscale` at the tag `v$TAILSCALE_VERSION`. If `./tailscale` already holds another version, the script checks out the pinned tag, but it stops if the clone has local changes. To change the version, edit `TAILSCALE_VERSION` in `build.sh`. Docker cross-compiles Tailscale in a Go build stage.
+
+After each build, the script fails if the image has a duplicate or empty layer, because RouterOS cannot mount such an image. The Dockerfile also starts the status endpoint during the build and fails if the response is not valid.
+
+| File | Platform | Base image | Devices |
+|---|---|---|---|
+| `tailscale-arm64.tar` | `linux/arm64` | `arm64v8/debian:bookworm-slim` | arm64 boards, such as the RB5009. |
+| `tailscale-arm32.tar` | `linux/arm/v5` | `arm32v5/debian:bookworm-slim` | EN7562CT boards, such as the hAP ax S and hEX Refresh. |
+
+The arm32 build uses `GOARM=5` and Debian's soft-float `armel` port. See [arm32 container stops with `SIGILL`](#arm32-container-stops-with-sigill).
+
+To find a device's architecture, run `/system/resource/print` and read `architecture-name`.
+
+### Deploy
 
 Run these commands on each device. The commands use the arm64 image. For a hAP, use `tailscale-arm32.tar`.
 
@@ -126,6 +148,57 @@ Run these commands on each device. The commands use the arm64 image. For a hAP, 
 
 5. To reach the tailnet from the LAN, route `100.64.0.0/10` to the container.
 
+### Upgrade
+
+Stop every container before you add the new image. See [Upgrade fails with `Text file busy`](#upgrade-fails-with-text-file-busy).
+
+1. Upload the new tar.
+2. Stop every container: `/container/stop [find]`.
+3. Remove the tailscale container.
+4. Add it again with the same settings. Wait until its status is `stopped`.
+5. Start all containers.
+
+The node keeps its identity, because `tailscaled.state` is on a data mount.
+
+### Remove
+
+1. Stop and remove the container:
+
+	```
+	/container/stop [find where hostname="<device-name>"]
+	/container/remove [find where hostname="<device-name>"]
+	```
+
+2. Remove the settings and the network:
+
+	```
+	/container/envs/remove [find where list=tailscale]
+	/container/mounts/remove [find where list=tailscale]
+	/interface/bridge/port/remove [find where interface=veth1]
+	/interface/veth/remove veth1
+	```
+
+3. Delete `/storage/tailscale-<arch>.tar` and `/storage/container-data/tailscale`. Deleting the data directory destroys the node identity.
+4. Delete the machine in the Tailscale admin console.
+
+If you created the `containers` bridge and its address only for this container, remove them too.
+
+### SSH
+
+`sshd` accepts public keys only. At start, `tailscale.sh` writes `AUTHORIZED_KEYS` to `/root/.ssh/authorized_keys`. If `AUTHORIZED_KEYS` is unset, the script deletes that file and logs a warning.
+
+The script creates each SSH host key in `/etc/ssh/host-keys` if it is missing. The keys persist on the `ssh-host-keys` mount, so the fingerprints survive a container rebuild.
+
+`sshd_config` sets `AllowTcpForwarding no`, so you cannot jump through the container. To reach its SSH from another host, enable forwarding on the device and use the device as a jump host:
+
+```
+/ip/ssh/set forwarding-enabled=local
+```
+
+```sh
+ssh -J admin@<device> root@172.17.0.2
+```
+
 ## Verify
 
 1. Check that the container is running:
@@ -155,71 +228,51 @@ Run these commands on each device. The commands use the arm64 image. For a hAP, 
 	# tailscale status
 	```
 
-## Upgrade
+## Gotchas and debugging
 
-If other containers on the device use the same Debian base, stop all of them before you add the new image. When a running container shares a layer with the new image, extraction fails with `Text file busy`.
+### arm32 container stops with `SIGILL`
 
-1. Upload the new tar.
-2. Stop every container: `/container/stop [find]`.
-3. Remove the tailscale container.
-4. Add it again with the same settings. Wait until its status is `stopped`.
-5. Start all containers.
+**Symptom.** The arm32 container exits with `SIGILL`.
+**Cause.** The EN7562CT container runtime raises `SIGILL` on ARMv7 hard-float code.
+**Fix.** Use `tailscale-arm32.tar`. It is built with `GOARM=5` on Debian's soft-float `armel` port.
 
-The node keeps its identity, because `tailscaled.state` is on a data mount.
+### Upgrade fails with `Text file busy`
 
-## Remove
+**Symptom.** Extraction of the new image fails with `Text file busy`.
+**Cause.** A running container shares a layer with the new image.
+**Fix.** Stop every container, remove the tailscale container, add it again, wait for `stopped`, then start all containers.
 
-1. Stop and remove the container:
+### The node comes up with a new identity
 
-	```
-	/container/stop [find where hostname="<device-name>"]
-	/container/remove [find where hostname="<device-name>"]
-	```
+**Symptom.** The node needs a new auth key and gets a new tailnet address.
+**Cause.** `tailscaled.state` was not on a data mount, or the data directory was deleted.
+**Fix.** Mount `/storage/container-data/tailscale/state` at `/var/lib/tailscale`.
 
-2. Remove the settings and the network:
+### A `tailscale up` flag disappears after a restart
 
-	```
-	/container/envs/remove [find where list=tailscale]
-	/container/mounts/remove [find where list=tailscale]
-	/interface/bridge/port/remove [find where interface=veth1]
-	/interface/veth/remove veth1
-	```
+**Symptom.** A flag set by hand, such as the exit node, is gone after a container restart.
+**Cause.** Each start runs `tailscale up --reset`.
+**Fix.** Put every flag in `TAILSCALE_ARGS` and add the container again.
 
-3. Delete `/storage/tailscale-<arch>.tar` and `/storage/container-data/tailscale`. Deleting the data directory destroys the node identity.
-4. Delete the machine in the Tailscale admin console.
+### The container is killed instead of stopping cleanly
 
-If you created the `containers` bridge and its address only for this container, remove them too.
+**Symptom.** RouterOS sends `SIGKILL`, `tailscaled` cannot tell the control server that it is leaving, and another subnet router takes over later.
+**Cause.** RouterOS sends the stop signal only if PID 1 has a signal handler.
+**Fix.** Keep `ts-init` as PID 1. See [Process model](#process-model).
 
-## Process model
+### Build fails with `unexpected EOF`
 
-```
-ts-init (PID 1)
-└── tailscale.sh
-    ├── tailscaled
-    ├── busybox httpd (status endpoint)
-    └── sshd -D
-```
+**Symptom.** The build fails while it downloads Go modules.
+**Cause.** The connection to `proxy.golang.org` dropped.
+**Fix.** Run the build again.
 
-`ts-init` ([init/main.go](init/main.go)) adopts orphaned processes and reaps them. It forwards `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGWINCH` to `tailscale.sh`, and exits with the script's exit code.
+### SSH jump through the container fails
 
-RouterOS sends the stop signal only if PID 1 has a signal handler installed. Without one, RouterOS sends `SIGKILL`.
+**Symptom.** `ssh -J` through the container is refused.
+**Cause.** `sshd_config` sets `AllowTcpForwarding no`.
+**Fix.** Use the device as the jump host. See [SSH](#ssh).
 
-On `SIGTERM`, `tailscale.sh` stops `sshd`, the status server, and `tailscaled`. A clean `tailscaled` shutdown lets it tell the control server that it is leaving, so another subnet router takes over sooner.
+## Related
 
-If `tailscaled` exits, the script exits with its status. Use `restart-policy=on-failure` so RouterOS restarts the container.
-
-## SSH
-
-`sshd` accepts public keys only. At start, `tailscale.sh` writes `AUTHORIZED_KEYS` to `/root/.ssh/authorized_keys`. If `AUTHORIZED_KEYS` is unset, the script deletes that file and logs a warning.
-
-The script creates each SSH host key in `/etc/ssh/host-keys` if it is missing. The keys persist on the `ssh-host-keys` mount, so the fingerprints survive a container rebuild.
-
-`sshd_config` sets `AllowTcpForwarding no`, so you cannot jump through the container. To reach its SSH from another host, enable forwarding on the device and use the device as a jump host:
-
-```
-/ip/ssh/set forwarding-enabled=local
-```
-
-```sh
-ssh -J admin@<device> root@172.17.0.2
-```
+- [RouterOS container documentation](https://help.mikrotik.com/docs/display/ROS/Container)
+- [Tailscale documentation](https://tailscale.com/kb)
